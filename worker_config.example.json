@@ -1,0 +1,6 @@
+{
+  "server_url": "https://zeta.paradoxresearch.dev",
+  "display_name": "my-worker",
+  "worker_id": "00000000-0000-0000-0000-000000000000",
+  "api_key": "prv_xxxxxxxx_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
