@@ -1,3 +1,7 @@
+<p align="center">
+  <strong><a href="https://zeta.paradoxresearch.dev/">Research Dashboard at https://zeta.paradoxresearch.dev/</a></strong>
+</p>
+
 # Zeta compute clients
 
 Worker and compute engine for searching Riemann zeta zeros on the critical line. Run all commands from this directory so `zeta_worker.py` can import `zeta_engine.py`.
