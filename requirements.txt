@@ -1,0 +1,8 @@
+# ZetaEngine — Python 3.10+
+# Core worker + engine
+requests
+numpy
+mpmath
+
+# Optional GPU + high-precision stack (see cuda_requirements.txt):
+#   pip install -r cuda_requirements.txt

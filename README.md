@@ -6,6 +6,7 @@
 
 Worker and compute engine for searching Riemann zeta zeros on the critical line. Run all commands from this directory so `zeta_worker.py` can import `zeta_engine.py`.
 
+
 ## Setup
 
 Requires Python 3.10+:
@@ -14,9 +15,11 @@ Requires Python 3.10+:
 pip install requests numpy mpmath
 ```
 
-Optional (recommended):
-- **CuPy** — GPU acceleration for Tier 1 and parts of Tier 2
-- **python-flint** — faster arbitrary-precision paths in Tier 2 (falls back to `mpmath`)
+Optional CUDA GPU (recommended):
+```bash
+pip install requests numpy mpmath cupy-cuda12x[ctk] python-flint
+```
+
 
 ## Run
 

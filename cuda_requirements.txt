@@ -1,0 +1,15 @@
+# ZetaEngine — GPU / optional stack (Python 3.10+, NVIDIA CUDA)
+#
+# Installs core deps from requirements.txt plus recommended extras:
+#   python-flint — faster Tier 2 arbitrary-precision paths
+#   CuPy — GPU acceleration for Tier 1 and parts of Tier 2
+#
+# CuPy wheels must match your CUDA toolkit. If cupy-cuda12x is wrong for your
+# system, swap the last line for one of:
+#   cupy-cuda11x
+#   cupy-cuda12x
+# See https://docs.cupy.dev/en/stable/install.html
+
+-r requirements.txt
+python-flint
+cupy-cuda12x[ctk]
