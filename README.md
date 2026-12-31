@@ -9,15 +9,38 @@ Worker and compute engine for searching Riemann zeta zeros on the critical line.
 
 ## Setup
 
-Requires Python 3.10+:
+Requires Python 3.10+.
+
+Create and activate a virtual environment (recommended), then install dependencies.
+
+**Linux / macOS**
 
 ```bash
-pip install requests numpy mpmath
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-Optional CUDA GPU (recommended):
+**Windows (PowerShell)**
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+**Windows (Command Prompt)**
+
+```cmd
+py -m venv .venv
+.venv\Scripts\activate.bat
+pip install -r requirements.txt
+```
+
+Optional CUDA GPU and high-precision extras (after the venv is active):
+
 ```bash
-pip install requests numpy mpmath cupy-cuda12x[ctk] python-flint
+pip install -r cuda_requirements.txt
 ```
 
 
