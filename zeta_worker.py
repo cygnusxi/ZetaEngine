@@ -1,10 +1,6 @@
-# Copyright (c) 2026 Cygnus Codeworks (Paradox Research)
-# Source-available for auditing, contributing, and Official Network participation.
-# No commercial use, personal gain, or competing networks without written consent.
-# See LICENSE in the repository root for full terms.
-
 """Distributed Zeta Zero Worker Client."""
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
 import os
 import signal
@@ -47,9 +43,16 @@ _in_active_batch = False
 def _handle_signal(sig, frame):
     global _shutdown_requested
     if _in_active_batch:
-        print("\n[worker] Shutdown requested; finishing leased batch before exiting...")
+        print(
+            "\n[worker] Shutdown requested; finishing current window and submitting "
+            "completed batch work before exiting...",
+            flush=True,
+        )
     else:
-        print("\n[worker] Shutdown requested; finishing current work before exiting...")
+        print(
+            "\n[worker] Shutdown requested; finishing current work before exiting...",
+            flush=True,
+        )
     _shutdown_requested = True
 
 
@@ -217,8 +220,52 @@ def _submit_batch(session, server_url, headers, payloads: List[dict]):
     )
 
 
-def _run_tier1_sweep(task: dict, use_gpu: bool) -> dict:
-    return sweep_window_tier1(task["t_start"], task["t_end"], prefer_gpu=use_gpu)
+def _resolve_slice_width(cli_slice_width: Optional[int] = None) -> Optional[int]:
+    """Resolve internal super-window slice width from CLI --slice-width or ZETA_SLICE_WIDTH."""
+    if cli_slice_width is not None and int(cli_slice_width) > 0:
+        return int(cli_slice_width)
+    raw_env = (os.environ.get("ZETA_SLICE_WIDTH") or "").strip()
+    if raw_env:
+        try:
+            val = int(raw_env)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return None
+
+
+def _resolve_batch_size_hint(args, use_gpu: bool) -> Optional[int]:
+    """Resolve Tier 1 lease count hint from --batch-size, ZETA_BATCH_SIZE, or GPU super-window default."""
+    if args.tier != 1 or args.once:
+        return None
+    if args.batch_size is not None:
+        return max(1, int(args.batch_size))
+    raw_batch_env = (os.environ.get("ZETA_BATCH_SIZE") or "").strip()
+    if raw_batch_env:
+        try:
+            val = int(raw_batch_env)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    if use_gpu:
+        raw_width = (os.environ.get("ZETA_WINDOW_WIDTH") or "540000").strip()
+        try:
+            if Decimal(raw_width) >= Decimal("100000"):
+                return 15
+        except (InvalidOperation, ValueError):
+            pass
+    return None
+
+
+def _run_tier1_sweep(task: dict, use_gpu: bool, slice_width: Optional[int] = None) -> dict:
+    return sweep_window_tier1(
+        task["t_start"],
+        task["t_end"],
+        prefer_gpu=use_gpu,
+        slice_width=slice_width,
+    )
 
 
 def _run_tier2_inspect(task: dict, use_gpu: bool) -> dict:
@@ -306,7 +353,8 @@ def _process_single_task_loop(session, server_url, headers, args, use_gpu: bool)
     if tier == 2:
         result = _run_tier2_inspect(task, use_gpu)
     else:
-        result = _run_tier1_sweep(task, use_gpu)
+        slice_width = _resolve_slice_width(getattr(args, "slice_width", None))
+        result = _run_tier1_sweep(task, use_gpu, slice_width=slice_width)
 
     submit_payload = _build_submit_payload(task, result)
     sr = _submit_single(session, server_url, headers, submit_payload)
@@ -389,11 +437,12 @@ def _submit_completed_payloads(
     use_gpu: bool,
     completed_payloads: List[dict],
     wall_seconds: float,
+    prefer_batch_endpoint: bool = True,
 ) -> None:
     if not completed_payloads:
         return
 
-    use_batch_submit = len(completed_payloads) > 1
+    use_batch_submit = prefer_batch_endpoint or len(completed_payloads) > 1
 
     if use_batch_submit:
         sr = _submit_batch(session, server_url, headers, completed_payloads)
@@ -425,30 +474,63 @@ def _compute_and_submit_batch(session, server_url, headers, args, use_gpu: bool,
 
     completed_payloads: List[dict] = []
     batch_wall_start = time.perf_counter()
+    slice_width = _resolve_slice_width(getattr(args, "slice_width", None))
+    total_items = len(tasks)
     _in_active_batch = True
     try:
-        for task in tasks:
-            print(
-                f"[worker] Batch item {task['task_id'][:8]}… | T=[{task['t_start']}, {task['t_end']}]"
-            )
-            result = _run_tier1_sweep(task, use_gpu)
+        for idx, task in enumerate(tasks, 1):
+            if _shutdown_requested:
+                print(
+                    f"[worker] Shutdown requested mid-batch; stopping after "
+                    f"{len(completed_payloads)}/{total_items} completed window(s).",
+                    flush=True,
+                )
+                break
+            item_t0 = time.perf_counter()
+            result = _run_tier1_sweep(task, use_gpu, slice_width=slice_width)
+            item_dt = time.perf_counter() - item_t0
             completed_payloads.append(_build_submit_payload(task, result))
+            zeros = int(result.get("zeros_found", 0))
+            verified = bool(result.get("turing_verified", False))
+            anoms = len(result.get("anomalies") or ())
+            zps = zeros / max(item_dt, 1e-9)
+            print(
+                f"[worker] Batch {idx}/{total_items} | "
+                f"T=[{task['t_start']}, {task['t_end']}] | "
+                f"zeros={zeros:,} | verified={verified} | "
+                f"anomalies={anoms} | {item_dt:.1f}s ({zps:,.0f} z/s)",
+                flush=True,
+            )
+            if _shutdown_requested and idx < total_items:
+                print(
+                    f"[worker] Shutdown requested mid-batch; flushing "
+                    f"{len(completed_payloads)}/{total_items} completed window(s)...",
+                    flush=True,
+                )
+                break
     except KeyboardInterrupt:
         _shutdown_requested = True
         if completed_payloads:
-            print("[worker] Interrupted during batch; submitting work completed so far...")
+            print("[worker] Interrupted during batch; submitting work completed so far...", flush=True)
         raise
     finally:
         _in_active_batch = False
         wall = time.perf_counter() - batch_wall_start
         try:
             _submit_completed_payloads(
-                session, server_url, headers, args, use_gpu, completed_payloads, wall
+                session,
+                server_url,
+                headers,
+                args,
+                use_gpu,
+                completed_payloads,
+                wall,
+                prefer_batch_endpoint=True,
             )
         except KeyboardInterrupt:
             _shutdown_requested = True
             if completed_payloads:
-                print("[worker] Interrupted during submit; some results may not have been sent.")
+                print("[worker] Interrupted during submit; some results may not have been sent.", flush=True)
             raise
 
     return True
@@ -467,12 +549,10 @@ def run_worker(args) -> None:
     )
     headers = build_headers(cfg["api_key"])
 
-    lease_count_hint: Optional[int] = None
-    if args.tier == 1 and not args.once and args.batch_size is not None:
-        lease_count_hint = max(1, int(args.batch_size))
-    batch_api_available = args.tier == 1 and not args.once
-
     use_gpu = not args.cpu and HAS_CUPY
+    lease_count_hint = _resolve_batch_size_hint(args, use_gpu)
+    batch_api_available = args.tier == 1 and not args.once
+    slice_width = _resolve_slice_width(getattr(args, "slice_width", None))
     if args.tier == 2:
         mode = "GPU dense (CuPy) + mpmath polish" if use_gpu else "CPU dense (NumPy) + mpmath polish"
     else:
@@ -484,7 +564,8 @@ def run_worker(args) -> None:
         batch_note = f" | batch=server-sized{hint_note}"
     else:
         batch_note = ""
-    print(f"[worker] Starting Tier {args.tier} worker | backend={mode}{batch_note} | server={server_url}")
+    slice_note = f" | slice_width={slice_width or 'auto'}" if args.tier == 1 else ""
+    print(f"[worker] Starting Tier {args.tier} worker | backend={mode}{batch_note}{slice_note} | server={server_url}")
 
     backoff = 2
     while not _shutdown_requested:
@@ -541,8 +622,18 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help=(
-            "Optional Tier 1 lease count hint sent to the server (default: omit; server uses "
-            "ZETA_MAX_BATCH_SIZE and active-lease limits; ignored for Tier 2 or --once)"
+            "Optional Tier 1 lease count hint sent to the server (also reads ZETA_BATCH_SIZE; "
+            "defaults to 15 on GPU when ZETA_WINDOW_WIDTH >= 100000, else server-sized; "
+            "ignored for Tier 2 or --once)"
+        ),
+    )
+    parser.add_argument(
+        "--slice-width",
+        type=int,
+        default=0,
+        help=(
+            "Internal super-window slice width for Tier 1 sweeps (0=auto by height T; "
+            "also reads ZETA_SLICE_WIDTH)"
         ),
     )
     run_worker(parser.parse_args())

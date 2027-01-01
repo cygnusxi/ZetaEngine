@@ -1,14 +1,10 @@
-# Copyright (c) 2026 Cygnus Codeworks (Paradox Research)
-# Source-available for auditing, contributing, and Official Network participation.
-# No commercial use, personal gain, or competing networks without written consent.
-# See LICENSE in the repository root for full terms.
-
 """Zeta zero compute engines (Tier 1 GPU/CPU sweeper & Tier 2 arbitrary-precision inspector)."""
 import hashlib
+import json
 import math
 import os
 import time
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 import mpmath
@@ -2569,7 +2565,86 @@ def _find_suspect_brackets(
     ]
 
 
-def sweep_window_tier1(
+def _format_zeta_decimal(val: Decimal) -> str:
+    """Format a finite Decimal as an exact plain fixed-point string (never scientific notation)."""
+    with localcontext() as ctx:
+        ctx.prec = 64
+        d = val if isinstance(val, Decimal) else Decimal(str(val).strip())
+        if d == 0:
+            return "0"
+        s = format(d, "f")
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        return s or "0"
+
+
+def _choose_slice_width(
+    t_start_d: Decimal,
+    prefer_gpu: bool,
+    slice_width_override: Optional[int] = None,
+) -> int:
+    """Select the internal Tier 1 slice width for super-window partitioning."""
+    if slice_width_override is not None and int(slice_width_override) > 0:
+        return int(slice_width_override)
+
+    raw_env = (os.environ.get("ZETA_SLICE_WIDTH") or "").strip()
+    if raw_env:
+        try:
+            env_val = int(raw_env)
+            if env_val > 0:
+                return env_val
+        except ValueError:
+            pass
+
+    if prefer_gpu and HAS_CUPY:
+        if t_start_d < Decimal("1e14"):
+            return 900
+        if t_start_d < Decimal("1e17"):
+            return 2700
+        return 900
+
+    return 900
+
+
+def _compute_stitched_result_hash(
+    t_start_str: str,
+    t_end_str: str,
+    zeros_found: int,
+    turing_verified: bool,
+    spacing_histogram: List[int],
+    max_abs_s: float,
+    min_gap_normalized: Optional[float],
+) -> str:
+    """Deterministic, slice-width-independent 16-char SHA-256 hex digest for super-windows."""
+    summary = {
+        "t_start": str(t_start_str).strip(),
+        "t_end": str(t_end_str).strip(),
+        "zeros_found": int(zeros_found),
+        "turing_verified": bool(turing_verified),
+        "spacing_histogram": [int(v) for v in spacing_histogram],
+        "max_abs_s": round(float(max_abs_s), 6),
+        "min_gap_normalized": (
+            round(float(min_gap_normalized), 6)
+            if min_gap_normalized is not None
+            else None
+        ),
+    }
+    encoded = json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def _anomaly_sort_key(item: Dict[str, Any]):
+    raw_t = str(item.get("t_exact", "")).strip()
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 64
+            t_dec = Decimal(raw_t)
+        return (0, t_dec, str(item.get("anomaly_type", "")), str(item.get("metric_value", "")))
+    except (InvalidOperation, ValueError):
+        return (1, Decimal(0), raw_t, str(item.get("anomaly_type", "")))
+
+
+def _sweep_single_slice_tier1(
     t_start_str: str,
     t_end_str: str,
     samples_per_mean_gap: int = 16,
@@ -2578,8 +2653,9 @@ def sweep_window_tier1(
     force_cufft: bool = False,
     lehmer_threshold: float = 0.05,
     s_threshold: float = 2.0,
+    _edge_capture: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Tier 1 bulk sweeper on Re(s) = 1/2."""
+    """Single-slice Tier 1 bulk sweeper on Re(s) = 1/2 (core kernel path)."""
     t0 = time.perf_counter()
     t_start_d = Decimal(t_start_str)
     t_end_d = Decimal(t_end_str)
@@ -2783,6 +2859,21 @@ def sweep_window_tier1(
                     for idx in use_cand[order]
                 ]
 
+        if _edge_capture is not None:
+            edge_span = float(PAIR_CORR_U_MAX) * float(mean_spacing)
+            _edge_capture["width"] = float(width)
+            _edge_capture["mean_spacing"] = float(mean_spacing)
+            if len(dt_zeros) > 0:
+                _edge_capture["first_dt"] = float(dt_zeros[0])
+                _edge_capture["last_dt"] = float(dt_zeros[-1])
+                _edge_capture["head_dt"] = dt_zeros[dt_zeros < edge_span].copy()
+                _edge_capture["tail_dt"] = dt_zeros[dt_zeros > (width - edge_span)].copy()
+            else:
+                _edge_capture["first_dt"] = None
+                _edge_capture["last_dt"] = None
+                _edge_capture["head_dt"] = np.empty(0, dtype=np.float64)
+                _edge_capture["tail_dt"] = np.empty(0, dtype=np.float64)
+
         return {
             "method": method,
             "zeros_found": zeros_found,
@@ -2831,6 +2922,24 @@ def sweep_window_tier1(
     )
     suspect_brackets = [] if turing_verified else _find_suspect_brackets(grid, z_all)
 
+    if _edge_capture is not None:
+        t_mid_cpu = max(14.0, 0.5 * (t_start + t_end))
+        ms_cpu = TWO_PI / math.log(t_mid_cpu / TWO_PI)
+        edge_span = float(PAIR_CORR_U_MAX) * float(ms_cpu)
+        dt_cpu = np.asarray(zeros, dtype=np.float64) - float(t_start)
+        _edge_capture["width"] = float(width)
+        _edge_capture["mean_spacing"] = float(ms_cpu)
+        if len(dt_cpu) > 0:
+            _edge_capture["first_dt"] = float(dt_cpu[0])
+            _edge_capture["last_dt"] = float(dt_cpu[-1])
+            _edge_capture["head_dt"] = dt_cpu[dt_cpu < edge_span].copy()
+            _edge_capture["tail_dt"] = dt_cpu[dt_cpu > (width - edge_span)].copy()
+        else:
+            _edge_capture["first_dt"] = None
+            _edge_capture["last_dt"] = None
+            _edge_capture["head_dt"] = np.empty(0, dtype=np.float64)
+            _edge_capture["tail_dt"] = np.empty(0, dtype=np.float64)
+
     return {
         "method": method,
         "zeros_found": int(len(zeros)),
@@ -2838,6 +2947,261 @@ def sweep_window_tier1(
         "telemetry": telemetry,
         "anomalies": anomalies,
         "suspect_brackets": suspect_brackets,
+    }
+
+
+def sweep_window_tier1(
+    t_start_str: str,
+    t_end_str: str,
+    samples_per_mean_gap: int = 16,
+    batch_size: int = 2048,
+    prefer_gpu: bool = True,
+    force_cufft: bool = False,
+    lehmer_threshold: float = 0.05,
+    s_threshold: float = 2.0,
+    slice_width: Optional[int] = None,
+    progress_cb=None,
+) -> Dict[str, Any]:
+    """
+    Tier 1 bulk sweeper on Re(s) = 1/2 with transparent super-window slicing & lossless stitching.
+
+    Narrow windows (width <= chosen_slice_width) execute the exact single-slice path untouched.
+    Wider super-windows are partitioned into contiguous exact 64-digit Decimal slices and stitched
+    losslessly (including exact cross-boundary spacing gaps & pair-correlation counts).
+    """
+    with localcontext() as ctx:
+        ctx.prec = 64
+        t_start_d = Decimal(str(t_start_str).strip())
+        t_end_d = Decimal(str(t_end_str).strip())
+        width_d = t_end_d - t_start_d
+
+    chosen_slice_width = _choose_slice_width(t_start_d, prefer_gpu, slice_width)
+    if width_d <= Decimal(chosen_slice_width):
+        res = _sweep_single_slice_tier1(
+            t_start_str,
+            t_end_str,
+            samples_per_mean_gap=samples_per_mean_gap,
+            batch_size=batch_size,
+            prefer_gpu=prefer_gpu,
+            force_cufft=force_cufft,
+            lehmer_threshold=lehmer_threshold,
+            s_threshold=s_threshold,
+        )
+        if progress_cb is not None:
+            progress_cb(1, 1, res)
+        return res
+
+    t0 = time.perf_counter()
+    slices: List[Tuple[str, str]] = []
+    with localcontext() as ctx:
+        ctx.prec = 64
+        step_d = Decimal(chosen_slice_width)
+        cur = t_start_d
+        while cur < t_end_d:
+            nxt = min(cur + step_d, t_end_d)
+            slices.append((_format_zeta_decimal(cur), _format_zeta_decimal(nxt)))
+            cur = nxt
+
+    total_slices = len(slices)
+    total_zeros = 0
+    all_verified = True
+    stitched_anomalies: List[Dict[str, Any]] = []
+    stitched_suspect_brackets: List[Any] = []
+    method = "odlyzko_cuda_fp64" if (prefer_gpu and HAS_CUPY) else "odlyzko_cpu_fp64"
+
+    spacing_hist = np.zeros(40, dtype=np.int64)
+    pair_corr_hist: Optional[np.ndarray] = np.zeros(PAIR_CORR_NUM_BINS, dtype=np.int64)
+    fourier_cos: Optional[np.ndarray] = np.zeros(FOURIER_NUM_POINTS, dtype=np.float64)
+    gram_block_hist: Optional[Dict[str, int]] = _empty_gram_block_hist()
+    max_abs_s = 0.0
+    max_abs_z = 0.0
+    min_gap_norm: Optional[float] = None
+
+    # Exact cross-boundary tracking for consecutive gaps and pair correlation (u < PAIR_CORR_U_MAX)
+    prev_last_dist_to_boundary: Optional[float] = None
+    prev_tail_rel = np.empty(0, dtype=np.float64)  # <= 0 offsets relative to current slice start
+    pair_scale = float(PAIR_CORR_NUM_BINS) / float(PAIR_CORR_U_MAX)
+
+    for slice_idx, (s_start_str, s_end_str) in enumerate(slices, 1):
+        edge_info: Dict[str, Any] = {}
+        slice_res = _sweep_single_slice_tier1(
+            s_start_str,
+            s_end_str,
+            samples_per_mean_gap=samples_per_mean_gap,
+            batch_size=batch_size,
+            prefer_gpu=prefer_gpu,
+            force_cufft=force_cufft,
+            lehmer_threshold=lehmer_threshold,
+            s_threshold=s_threshold,
+            _edge_capture=edge_info,
+        )
+        if slice_idx == 1 and slice_res.get("method"):
+            method = str(slice_res["method"])
+
+        s_zeros = int(slice_res.get("zeros_found", 0))
+        s_verified = bool(slice_res.get("turing_verified", False))
+        total_zeros += s_zeros
+        if not s_verified:
+            all_verified = False
+            s_brackets = slice_res.get("suspect_brackets") or []
+            if s_brackets:
+                stitched_suspect_brackets.extend(s_brackets)
+            else:
+                stitched_suspect_brackets.append([s_start_str, s_end_str])
+
+        s_anoms = slice_res.get("anomalies") or []
+        if s_anoms:
+            stitched_anomalies.extend(s_anoms)
+
+        tel = slice_res.get("telemetry") or {}
+        s_sh = tel.get("spacing_histogram")
+        if s_sh is not None:
+            spacing_hist += np.asarray(s_sh, dtype=np.int64)
+
+        s_ms = edge_info.get("mean_spacing")
+        s_w = edge_info.get("width")
+        first_dt = edge_info.get("first_dt")
+        last_dt = edge_info.get("last_dt")
+        head_dt = edge_info.get("head_dt")
+        tail_dt = edge_info.get("tail_dt")
+
+        # Bridge consecutive gap across boundary from previous non-empty slice to this slice
+        if (
+            prev_last_dist_to_boundary is not None
+            and first_dt is not None
+            and s_ms is not None
+            and s_ms > 0.0
+        ):
+            cross_gap = (prev_last_dist_to_boundary + float(first_dt)) / float(s_ms)
+            if 0.0 <= cross_gap < 4.0:
+                b_idx = min(39, int(math.floor(cross_gap * 10.0)))
+                spacing_hist[b_idx] += 1
+            if cross_gap > 0.0:
+                if min_gap_norm is None or cross_gap < min_gap_norm:
+                    min_gap_norm = float(cross_gap)
+
+        # Stitch pair_corr_histogram (including cross-boundary pairs)
+        if not s_verified:
+            pair_corr_hist = None
+            fourier_cos = None
+            gram_block_hist = None
+        else:
+            if pair_corr_hist is not None:
+                s_pc = tel.get("pair_corr_histogram")
+                if s_pc is not None:
+                    pair_corr_hist += np.asarray(s_pc, dtype=np.int64)
+                elif s_zeros >= 2:
+                    pair_corr_hist = None
+
+                if (
+                    pair_corr_hist is not None
+                    and prev_tail_rel.size > 0
+                    and head_dt is not None
+                    and len(head_dt) > 0
+                    and s_ms is not None
+                    and s_ms > 0.0
+                ):
+                    diff_mat = (head_dt[None, :] - prev_tail_rel[:, None]) / float(s_ms)
+                    valid = diff_mat[(diff_mat >= 0.0) & (diff_mat < float(PAIR_CORR_U_MAX))]
+                    if valid.size > 0:
+                        bins = np.floor(valid * pair_scale).astype(np.int64)
+                        bins = np.minimum(bins, PAIR_CORR_NUM_BINS - 1)
+                        pair_corr_hist += np.bincount(bins, minlength=PAIR_CORR_NUM_BINS)
+
+            if fourier_cos is not None:
+                s_fc = tel.get("fourier_cos")
+                if s_fc is not None:
+                    fourier_cos += np.asarray(s_fc, dtype=np.float64)
+                elif s_zeros == 1 and first_dt is not None:
+                    fourier_cos += np.asarray(
+                        _compute_fourier_prime_spectrum(
+                            s_start_str,
+                            np.array([float(first_dt)], dtype=np.float64),
+                            use_gpu=bool(prefer_gpu and HAS_CUPY),
+                        ),
+                        dtype=np.float64,
+                    )
+                elif s_zeros >= 2:
+                    fourier_cos = None
+
+            if gram_block_hist is not None:
+                s_gb = tel.get("gram_block_hist")
+                if isinstance(s_gb, dict):
+                    for k in ("1", "2", "3", "4", "5+"):
+                        gram_block_hist[k] += int(s_gb.get(k, 0))
+                else:
+                    gram_block_hist = None
+
+        # Advance cross-boundary state to the end of this slice
+        if s_w is not None:
+            if last_dt is not None:
+                prev_last_dist_to_boundary = float(s_w) - float(last_dt)
+            elif prev_last_dist_to_boundary is not None:
+                prev_last_dist_to_boundary += float(s_w)
+
+            if s_ms is not None and s_ms > 0.0:
+                edge_span = float(PAIR_CORR_U_MAX) * float(s_ms)
+                shifted_prev = prev_tail_rel - float(s_w)
+                shifted_prev = shifted_prev[shifted_prev > -edge_span]
+                if tail_dt is not None and len(tail_dt) > 0:
+                    cur_tail = np.asarray(tail_dt, dtype=np.float64) - float(s_w)
+                    cur_tail = cur_tail[cur_tail > -edge_span]
+                    prev_tail_rel = (
+                        np.concatenate((shifted_prev, cur_tail))
+                        if shifted_prev.size > 0
+                        else cur_tail
+                    )
+                else:
+                    prev_tail_rel = shifted_prev
+
+        s_max_s = tel.get("max_abs_s")
+        if s_max_s is not None and float(s_max_s) > max_abs_s:
+            max_abs_s = float(s_max_s)
+
+        s_max_z = tel.get("max_abs_z")
+        if s_max_z is not None and float(s_max_z) > max_abs_z:
+            max_abs_z = float(s_max_z)
+
+        s_min_g = tel.get("min_gap_normalized")
+        if s_min_g is not None:
+            gv = float(s_min_g)
+            if min_gap_norm is None or gv < min_gap_norm:
+                min_gap_norm = gv
+
+        if progress_cb is not None:
+            progress_cb(slice_idx, total_slices, slice_res)
+
+    stitched_anomalies.sort(key=_anomaly_sort_key)
+    spacing_list = spacing_hist.tolist()
+    elapsed = time.perf_counter() - t0
+
+    telemetry = {
+        "max_abs_z": float(max_abs_z),
+        "max_abs_s": float(max_abs_s),
+        "min_gap_normalized": min_gap_norm,
+        "spacing_histogram": spacing_list,
+        "pair_corr_histogram": pair_corr_hist.tolist() if (all_verified and pair_corr_hist is not None) else None,
+        "fourier_cos": [float(v) for v in fourier_cos.tolist()] if (all_verified and fourier_cos is not None) else None,
+        "gram_block_hist": gram_block_hist if (all_verified and gram_block_hist is not None) else None,
+        "result_hash": _compute_stitched_result_hash(
+            t_start_str,
+            t_end_str,
+            total_zeros,
+            all_verified,
+            spacing_list,
+            max_abs_s,
+            min_gap_norm,
+        ),
+        "compute_seconds": round(elapsed, 4),
+    }
+
+    return {
+        "method": method,
+        "zeros_found": int(total_zeros),
+        "turing_verified": bool(all_verified),
+        "telemetry": telemetry,
+        "anomalies": stitched_anomalies,
+        "suspect_brackets": stitched_suspect_brackets if not all_verified else [],
     }
 
 
