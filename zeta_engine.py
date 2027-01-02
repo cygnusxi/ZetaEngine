@@ -1,9 +1,14 @@
+# Copyright (c) 2026 Cygnus Codeworks (Paradox Research)
+# Source-available for auditing, contributing, and Official Network participation.
+# No commercial use, personal gain, or competing networks without written consent.
+# See LICENSE in the repository root for full terms.
 """Zeta zero compute engines (Tier 1 GPU/CPU sweeper & Tier 2 arbitrary-precision inspector)."""
 import hashlib
 import json
 import math
 import os
 import time
+from collections import OrderedDict
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1704,18 +1709,162 @@ def _extract_extreme_s_excursions(
     return excursions
 
 
+# Tier 1 tail-histogram & waterline constants (must match server aggregation bit-for-bit).
+BASELINE_S_THRESHOLD = 2.0
+BASELINE_LEHMER_THRESHOLD = 0.05
+
+S_PEAK_HIST_NUM_BINS = 101
+S_PEAK_HIST_MIN = 1.50
+S_PEAK_HIST_MAX = 6.50
+S_PEAK_HIST_STEP = 0.05
+
+LEHMER_LOG_HIST_NUM_BINS = 66
+LEHMER_LOG_HIST_MIN_EXP = -9.0
+LEHMER_LOG_HIST_MAX_EXP = -1.0
+LEHMER_LOG_HIST_STEP = 0.125
+
+
+def _s_peak_bin_index(val) -> Optional[int]:
+    """Map |S(t)| to a 101-bin histogram index for Tier 1 tail statistics."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        v = abs(float(val))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v < S_PEAK_HIST_MIN:
+        return None
+    if v >= S_PEAK_HIST_MAX:
+        return S_PEAK_HIST_NUM_BINS - 1
+    idx = int(math.floor((v - S_PEAK_HIST_MIN) / S_PEAK_HIST_STEP + 1e-12))
+    return min(S_PEAK_HIST_NUM_BINS - 2, max(0, idx))
+
+
+def _lehmer_log_bin_index(val) -> Optional[int]:
+    """Map positive Lehmer gap delta to a 66-bin log10 index for Tier 1 tail statistics."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v <= 0.0:
+        return None
+    if v < 1e-9:
+        return 0
+    if v >= 0.1:
+        return LEHMER_LOG_HIST_NUM_BINS - 1
+    log_v = math.log10(v)
+    offset = int(math.floor((log_v - LEHMER_LOG_HIST_MIN_EXP) / LEHMER_LOG_HIST_STEP + 1e-12))
+    return 1 + min(LEHMER_LOG_HIST_NUM_BINS - 3, max(0, offset))
+
+
+def _clamp_tier1_waterlines(
+    s_threshold: float = BASELINE_S_THRESHOLD,
+    lehmer_threshold: float = BASELINE_LEHMER_THRESHOLD,
+) -> Tuple[float, float]:
+    """Clamp optional Tier 1 waterlines safely against baseline (2.0, 0.05)."""
+    try:
+        eff_s = float(s_threshold)
+        if not math.isfinite(eff_s):
+            eff_s = BASELINE_S_THRESHOLD
+    except (TypeError, ValueError):
+        eff_s = BASELINE_S_THRESHOLD
+    eff_s = max(BASELINE_S_THRESHOLD, eff_s)
+
+    try:
+        eff_l = float(lehmer_threshold)
+        if not math.isfinite(eff_l):
+            eff_l = BASELINE_LEHMER_THRESHOLD
+    except (TypeError, ValueError):
+        eff_l = BASELINE_LEHMER_THRESHOLD
+    eff_l = min(BASELINE_LEHMER_THRESHOLD, max(0.0, eff_l))
+    return eff_s, eff_l
+
+
+def _partition_tier1_anomalies(
+    anomalies: List[Dict[str, Any]],
+    eff_s: float,
+    eff_l: float,
+    max_lehmer_pairs: int = 20,
+) -> Tuple[List[Dict[str, Any]], List[int], List[int]]:
+    """Partition baseline-detected Tier 1 anomalies into emitted rows + filtered tail histograms.
+
+    Strict partition (zero double-counting, zero dropped counts):
+      - extreme_s: |metric| >= eff_s emitted; 2.0 <= |metric| < eff_s folded into filtered_s_peak_hist.
+      - lehmer_pair: 0 < delta <= eff_l kept up to max_lehmer_pairs (tightest first), with any
+        cap-overflow pairs and all (eff_l < delta < 0.05) pairs folded into filtered_lehmer_log_hist.
+      - All other anomaly types (lehmer_triple, rosser_violation, missing_zeros, RH candidates, etc.)
+        are NEVER filtered.
+    """
+    filtered_s = [0] * S_PEAK_HIST_NUM_BINS
+    filtered_l = [0] * LEHMER_LOG_HIST_NUM_BINS
+    kept: List[Dict[str, Any]] = []
+    lehmer_pair_candidates: List[Tuple[float, int, Dict[str, Any]]] = []
+
+    for seq_idx, item in enumerate(anomalies):
+        a_type = item.get("anomaly_type")
+        if a_type == "extreme_s":
+            try:
+                val = abs(float(item.get("metric_value")))
+            except (TypeError, ValueError):
+                kept.append(item)
+                continue
+            if not math.isfinite(val):
+                kept.append(item)
+            elif val >= eff_s:
+                kept.append(item)
+            elif val >= BASELINE_S_THRESHOLD:
+                bin_idx = _s_peak_bin_index(val)
+                if bin_idx is not None:
+                    filtered_s[bin_idx] += 1
+            else:
+                kept.append(item)
+        elif a_type == "lehmer_pair":
+            try:
+                delta = float(item.get("metric_value"))
+            except (TypeError, ValueError):
+                kept.append(item)
+                continue
+            if not math.isfinite(delta) or delta <= 0.0:
+                kept.append(item)
+            elif delta <= eff_l:
+                lehmer_pair_candidates.append((delta, seq_idx, item))
+            elif delta < BASELINE_LEHMER_THRESHOLD:
+                bin_idx = _lehmer_log_bin_index(delta)
+                if bin_idx is not None:
+                    filtered_l[bin_idx] += 1
+            else:
+                kept.append(item)
+        else:
+            kept.append(item)
+
+    if lehmer_pair_candidates:
+        lehmer_pair_candidates.sort(key=lambda entry: (entry[0], entry[1]))
+        cap = max(0, int(max_lehmer_pairs))
+        for _delta, _seq, item in lehmer_pair_candidates[:cap]:
+            kept.append(item)
+        for delta, _seq, _item in lehmer_pair_candidates[cap:]:
+            bin_idx = _lehmer_log_bin_index(delta)
+            if bin_idx is not None:
+                filtered_l[bin_idx] += 1
+
+    return kept, filtered_s, filtered_l
+
+
 def _collect_lehmer_anomalies(
     t_window: np.ndarray,
     t_right: np.ndarray,
     mean_spacing: float,
     fmt_fn,
     lehmer_threshold: float = 0.05,
-    max_items: int = 20,
+    max_items: Optional[int] = 20,
+    max_triple_items: Optional[int] = 20,
 ) -> Tuple[List[Dict[str, Any]], Any]:
     """
     Detect Lehmer pairs and Lehmer triples starting inside [t_start, t_end),
     optionally using right-side overlap zeros so boundary-straddling hits are never missed.
-    Hits are sorted by tightest normalized span before slicing [:max_items].
+    Hits are sorted by tightest normalized span before optional [:max_items] slicing.
     """
     anomalies: List[Dict[str, Any]] = []
     n_win = len(t_window)
@@ -1732,7 +1881,9 @@ def _collect_lehmer_anomalies(
         min_gap_norm = float(np.min(pair_norm))
         tight_idx = np.flatnonzero(pair_norm < lehmer_threshold)
         if len(tight_idx) > 0:
-            order = tight_idx[np.argsort(pair_norm[tight_idx])][:max_items]
+            order = tight_idx[np.argsort(pair_norm[tight_idx])]
+            if max_items is not None:
+                order = order[:max_items]
             for idx in order:
                 anomalies.append(
                     {
@@ -1747,7 +1898,9 @@ def _collect_lehmer_anomalies(
         triple_norm = (t_all[2 : n_triples + 2] - t_all[:n_triples]) / mean_spacing
         t3_idx = np.flatnonzero(triple_norm < lehmer_threshold)
         if len(t3_idx) > 0:
-            order3 = t3_idx[np.argsort(triple_norm[t3_idx])][:max_items]
+            order3 = t3_idx[np.argsort(triple_norm[t3_idx])]
+            if max_triple_items is not None:
+                order3 = order3[:max_triple_items]
             for idx in order3:
                 anomalies.append(
                     {
@@ -2448,9 +2601,11 @@ def _build_telemetry_and_anomalies(
     use_gpu: bool = True,
     right_overlap_zeros: np.ndarray = None,
     t_start_str: Optional[str] = None,
+    include_filtered_hists: bool = True,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool]:
     """Compute compact ML telemetry, GUE spacing histogram, and flag anomalies."""
     zeros_found = int(len(zeros))
+    eff_s, eff_l = _clamp_tier1_waterlines(s_threshold, lehmer_threshold)
 
     # Mean spacing at window midpoint: 2pi / ln(t / 2pi)
     t_mid = max(14.0, 0.5 * (t_start + t_end))
@@ -2476,11 +2631,18 @@ def _build_telemetry_and_anomalies(
         t_right,
         mean_spacing,
         lambda v: f"{v:.12f}",
-        lehmer_threshold=lehmer_threshold,
+        lehmer_threshold=BASELINE_LEHMER_THRESHOLD if include_filtered_hists else lehmer_threshold,
+        max_items=None if include_filtered_hists else 20,
     )
     anomalies.extend(lehmer_hits)
 
-    gram = _verify_window_gram_turing(t_start, t_end, zeros, use_gpu=use_gpu, s_threshold=s_threshold)
+    gram = _verify_window_gram_turing(
+        t_start,
+        t_end,
+        zeros,
+        use_gpu=use_gpu,
+        s_threshold=BASELINE_S_THRESHOLD if include_filtered_hists else s_threshold,
+    )
     turing_verified = gram["turing_verified"]
     max_abs_s = gram["max_abs_s"]
 
@@ -2513,6 +2675,16 @@ def _build_telemetry_and_anomalies(
                 }
             )
 
+    filtered_s_peak_hist: Optional[List[int]] = None
+    filtered_lehmer_log_hist: Optional[List[int]] = None
+    if include_filtered_hists:
+        anomalies, fs_hist, fl_hist = _partition_tier1_anomalies(
+            anomalies, eff_s, eff_l, max_lehmer_pairs=20
+        )
+        if turing_verified:
+            filtered_s_peak_hist = fs_hist
+            filtered_lehmer_log_hist = fl_hist
+
     # Deterministic SHA-256 fingerprint of the detected zeros
     h = hashlib.sha256()
     for z_val in zeros:
@@ -2535,6 +2707,8 @@ def _build_telemetry_and_anomalies(
         "pair_corr_histogram": pair_corr_histogram,
         "fourier_cos": fourier_cos,
         "gram_block_hist": gram_block_hist,
+        "filtered_s_peak_hist": filtered_s_peak_hist,
+        "filtered_lehmer_log_hist": filtered_lehmer_log_hist,
         "result_hash": h.hexdigest(),
         "compute_seconds": round(elapsed, 4),
     }
@@ -2717,6 +2891,7 @@ def _sweep_single_slice_tier1(
             sign_changes, z_all, delta, dt_origin=eval_dt_start
         )
 
+        eff_s, eff_l = _clamp_tier1_waterlines(s_threshold, lehmer_threshold)
         gram = _verify_window_gram_turing_high_t(
             t_start_str,
             t_end_str,
@@ -2727,7 +2902,7 @@ def _sweep_single_slice_tier1(
             eval_dt_start=eval_dt_start,
             eval_dt_end=eval_dt_end,
             use_outer_anchors=use_outer_anchors,
-            s_threshold=s_threshold,
+            s_threshold=BASELINE_S_THRESHOLD,
         )
         if not gram["turing_verified"] and gram["missing_count"] > 0:
             extra_dt = _recover_subgrid_roots_lagrange8(
@@ -2748,7 +2923,7 @@ def _sweep_single_slice_tier1(
                     eval_dt_start=eval_dt_start,
                     eval_dt_end=eval_dt_end,
                     use_outer_anchors=use_outer_anchors,
-                    s_threshold=s_threshold,
+                    s_threshold=BASELINE_S_THRESHOLD,
                 )
 
         elapsed = time.perf_counter() - t0
@@ -2780,7 +2955,8 @@ def _sweep_single_slice_tier1(
             dt_right,
             mean_spacing,
             lambda v: _fmt_t(v, 12),
-            lehmer_threshold=lehmer_threshold,
+            lehmer_threshold=BASELINE_LEHMER_THRESHOLD,
+            max_items=None,
         )
         anomalies.extend(lehmer_hits)
 
@@ -2813,6 +2989,12 @@ def _sweep_single_slice_tier1(
                     }
                 )
 
+        anomalies, fs_hist, fl_hist = _partition_tier1_anomalies(
+            anomalies, eff_s, eff_l, max_lehmer_pairs=20
+        )
+        filtered_s_peak_hist = fs_hist if turing_verified else None
+        filtered_lehmer_log_hist = fl_hist if turing_verified else None
+
         h = hashlib.sha256()
         for dt_z in dt_zeros:
             h.update(f"{_fmt_t(float(dt_z), 9)}\n".encode("ascii"))
@@ -2835,6 +3017,8 @@ def _sweep_single_slice_tier1(
             "pair_corr_histogram": pair_corr_histogram,
             "fourier_cos": fourier_cos,
             "gram_block_hist": gram_block_hist,
+            "filtered_s_peak_hist": filtered_s_peak_hist,
+            "filtered_lehmer_log_hist": filtered_lehmer_log_hist,
             "result_hash": h.hexdigest(),
             "compute_seconds": round(elapsed, 4),
         }
@@ -3013,6 +3197,8 @@ def sweep_window_tier1(
     pair_corr_hist: Optional[np.ndarray] = np.zeros(PAIR_CORR_NUM_BINS, dtype=np.int64)
     fourier_cos: Optional[np.ndarray] = np.zeros(FOURIER_NUM_POINTS, dtype=np.float64)
     gram_block_hist: Optional[Dict[str, int]] = _empty_gram_block_hist()
+    filtered_s_peak_hist: Optional[np.ndarray] = np.zeros(S_PEAK_HIST_NUM_BINS, dtype=np.int64)
+    filtered_lehmer_log_hist: Optional[np.ndarray] = np.zeros(LEHMER_LOG_HIST_NUM_BINS, dtype=np.int64)
     max_abs_s = 0.0
     max_abs_z = 0.0
     min_gap_norm: Optional[float] = None
@@ -3085,7 +3271,21 @@ def sweep_window_tier1(
             pair_corr_hist = None
             fourier_cos = None
             gram_block_hist = None
+            filtered_s_peak_hist = None
+            filtered_lehmer_log_hist = None
         else:
+            if filtered_s_peak_hist is not None:
+                s_fs = tel.get("filtered_s_peak_hist")
+                if s_fs is not None and len(s_fs) == S_PEAK_HIST_NUM_BINS:
+                    filtered_s_peak_hist += np.asarray(s_fs, dtype=np.int64)
+                else:
+                    filtered_s_peak_hist = None
+            if filtered_lehmer_log_hist is not None:
+                s_fl = tel.get("filtered_lehmer_log_hist")
+                if s_fl is not None and len(s_fl) == LEHMER_LOG_HIST_NUM_BINS:
+                    filtered_lehmer_log_hist += np.asarray(s_fl, dtype=np.int64)
+                else:
+                    filtered_lehmer_log_hist = None
             if pair_corr_hist is not None:
                 s_pc = tel.get("pair_corr_histogram")
                 if s_pc is not None:
@@ -3183,6 +3383,8 @@ def sweep_window_tier1(
         "pair_corr_histogram": pair_corr_hist.tolist() if (all_verified and pair_corr_hist is not None) else None,
         "fourier_cos": [float(v) for v in fourier_cos.tolist()] if (all_verified and fourier_cos is not None) else None,
         "gram_block_hist": gram_block_hist if (all_verified and gram_block_hist is not None) else None,
+        "filtered_s_peak_hist": filtered_s_peak_hist.tolist() if (all_verified and filtered_s_peak_hist is not None) else None,
+        "filtered_lehmer_log_hist": filtered_lehmer_log_hist.tolist() if (all_verified and filtered_lehmer_log_hist is not None) else None,
         "result_hash": _compute_stitched_result_hash(
             t_start_str,
             t_end_str,
@@ -3759,28 +3961,40 @@ def _merge_arb_roots_into_dt(
     arb_roots: List[str],
     t_start_str: str,
     dps: int,
-    dedupe_tol: float = 1e-8,
+    dedupe_tol: float = 1e-6,
+    replace_ranges: Optional[List[Tuple[float, float]]] = None,
 ) -> np.ndarray:
     """
     Merge Arb-polished root strings into a sorted offset array dt_base (dt = t - t_start),
     replacing any existing FP64 root within dedupe_tol so zeros are never double-counted.
+    replace_ranges drops stale dt_base entries strictly inside each (lo, hi) before insert.
     """
-    if not arb_roots:
+    if not arb_roots and not replace_ranges:
         return dt_base
     with localcontext() as ctx:
         ctx.prec = max(64, dps + 16)
         t0_d = Decimal(t_start_str)
         arb_dts = [float(Decimal(r) - t0_d) for r in arb_roots]
 
-    base_list = dt_base.tolist()
-    keep = np.ones(len(base_list), dtype=bool)
-    if len(base_list) > 0:
+    base_arr = np.asarray(dt_base, dtype=np.float64)
+    keep = np.ones(len(base_arr), dtype=bool)
+    if replace_ranges and len(base_arr) > 0:
+        for r_lo, r_hi in replace_ranges:
+            inside = (base_arr > float(r_lo)) & (base_arr < float(r_hi))
+            keep &= ~inside
+    base_kept = base_arr[keep]
+    if len(arb_dts) > 0 and len(base_kept) > 0:
+        keep2 = np.ones(len(base_kept), dtype=bool)
+        base_list = base_kept.tolist()
         for dt_new in arb_dts:
-            pos = int(np.searchsorted(dt_base, dt_new))
+            pos = int(np.searchsorted(base_kept, dt_new))
             for cand in (pos - 1, pos):
                 if 0 <= cand < len(base_list) and abs(base_list[cand] - dt_new) <= dedupe_tol:
-                    keep[cand] = False
-    merged = np.concatenate((dt_base[keep], np.array(arb_dts, dtype=np.float64)))
+                    keep2[cand] = False
+        base_kept = base_kept[keep2]
+    if not arb_dts:
+        return base_kept if len(base_kept) else base_arr
+    merged = np.concatenate((base_kept, np.array(arb_dts, dtype=np.float64)))
     merged.sort()
     return merged
 
@@ -4265,6 +4479,286 @@ def _certify_extreme_s_local_arb(
     return True, exact_abs_s, z_samples
 
 
+def _tier2_hash_root_list(root_strs: List[str]) -> str:
+    h = hashlib.sha256()
+    for r in root_strs:
+        h.update(f"{r}\n".encode("ascii"))
+    return h.hexdigest()
+
+
+def _dedupe_tier2_anomalies(anomalies: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen = set()
+    out: List[Dict[str, Any]] = []
+    for item in anomalies:
+        key = (item.get("anomaly_type"), item.get("t_exact"), item.get("metric_value"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    out.sort(key=_anomaly_sort_key)
+    return out
+
+
+def _partition_window_slices(
+    t_start_d: Decimal,
+    t_end_d: Decimal,
+    slice_w: int,
+) -> List[Tuple[str, str]]:
+    slices: List[Tuple[str, str]] = []
+    with localcontext() as ctx:
+        ctx.prec = 64
+        step_d = Decimal(int(slice_w))
+        cur = t_start_d
+        while cur < t_end_d:
+            nxt = min(cur + step_d, t_end_d)
+            slices.append((_format_zeta_decimal(cur), _format_zeta_decimal(nxt)))
+            cur = nxt
+    return slices
+
+
+def _bracket_bounds_decimal(entry: Any) -> Tuple[Decimal, Decimal]:
+    with localcontext() as ctx:
+        ctx.prec = 64
+        if isinstance(entry, dict):
+            lo_s = str(entry.get("lo") or entry.get("t_lo") or entry.get("start") or entry.get("t_exact"))
+            hi_s = str(entry.get("hi") or entry.get("t_hi") or entry.get("end") or entry.get("t_exact"))
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            lo_s, hi_s = str(entry[0]), str(entry[1])
+        else:
+            raise ValueError(f"Unsupported suspect_bracket format: {entry!r}")
+        lo_d = Decimal(lo_s.strip())
+        hi_d = Decimal(hi_s.strip())
+        lo_d, hi_d = min(lo_d, hi_d), max(lo_d, hi_d)
+        return lo_d, hi_d
+
+
+def _map_brackets_to_slices(
+    t_start_d: Decimal,
+    t_end_d: Decimal,
+    slice_w: int,
+    suspect_brackets: Optional[List[Any]],
+) -> "OrderedDict[Tuple[str, str], List[Any]]":
+    slices = _partition_window_slices(t_start_d, t_end_d, slice_w)
+    num_slices = len(slices)
+    step_d = Decimal(int(slice_w))
+    slice_keys = OrderedDict((key, []) for key in slices)
+
+    with localcontext() as ctx:
+        ctx.prec = 64
+        for entry in suspect_brackets or []:
+            lo_d, hi_d = _bracket_bounds_decimal(entry)
+            i_lo = int((lo_d - t_start_d) // step_d)
+            i_hi = int((hi_d - t_start_d) // step_d)
+            if hi_d > lo_d and (hi_d - t_start_d) % step_d == 0:
+                i_hi = int((hi_d - t_start_d) // step_d) - 1
+            i_lo = max(0, min(i_lo, num_slices - 1))
+            i_hi = max(0, min(i_hi, num_slices - 1))
+            if i_hi < i_lo:
+                i_hi = i_lo
+            for idx in range(i_lo, i_hi + 1):
+                slice_keys[slices[idx]].append(entry)
+
+    out: OrderedDict = OrderedDict()
+    for key, vals in slice_keys.items():
+        if vals:
+            out[key] = vals
+    return out
+
+
+def _super_window_result_hash(
+    t_start_str: str,
+    t_end_str: str,
+    zeros_found: int,
+    turing_verified: bool,
+    root_strs: List[str],
+) -> str:
+    if root_strs:
+        return _tier2_hash_root_list(root_strs)
+    return _compute_stitched_result_hash(
+        t_start_str,
+        t_end_str,
+        int(zeros_found),
+        bool(turing_verified),
+        [],
+        0.0,
+        None,
+    )
+
+
+def _tier2_uncrossed_min_brackets_from_cufft(
+    cufft_info: Dict[str, Any],
+    t_start_d: Decimal,
+    width_f: float,
+    work_dps: int,
+    max_brackets: int = 8,
+    half_grid_steps: int = 2,
+) -> List[Tuple[str, str]]:
+    """Top uncrossed same-sign |Z| local minima on the padded cuFFT grid (±half_grid_steps)."""
+    z_all = np.asarray(cufft_info["z_all"], dtype=np.float64)
+    if len(z_all) < 3:
+        return []
+    delta = float(cufft_info["delta"])
+    eval_dt_start = float(cufft_info["eval_dt_start"])
+    width = float(width_f)
+
+    same_sign = (z_all[:-2] * z_all[1:-1] > 0.0) & (z_all[1:-1] * z_all[2:] > 0.0)
+    abs_z = np.abs(z_all)
+    local_min = (abs_z[1:-1] < abs_z[:-2]) & (abs_z[1:-1] <= abs_z[2:])
+    cand_idx = np.where(same_sign & local_min)[0] + 1
+    if len(cand_idx) == 0:
+        return []
+
+    lo_dt = eval_dt_start + (cand_idx - half_grid_steps) * delta
+    hi_dt = eval_dt_start + (cand_idx + half_grid_steps) * delta
+    in_win = (hi_dt >= 0.0) & (lo_dt <= width)
+    use_cand = cand_idx[in_win] if np.any(in_win) else cand_idx
+    order = np.argsort(abs_z[use_cand])[:max_brackets]
+
+    brackets: List[Tuple[str, str]] = []
+    with localcontext() as ctx:
+        ctx.prec = max(64, work_dps + 16)
+        for idx in use_cand[order]:
+            lo_s = f"{t_start_d + Decimal(f'{float(eval_dt_start + (int(idx) - half_grid_steps) * delta):.15f}'):.15f}"
+            hi_s = f"{t_start_d + Decimal(f'{float(eval_dt_start + (int(idx) + half_grid_steps) * delta):.15f}'):.15f}"
+            brackets.append((lo_s, hi_s))
+    return brackets
+
+
+def _split_dt_interval_around_roots(
+    ga_dt: float,
+    gb_dt: float,
+    root_dts: np.ndarray,
+    margin: float = 1e-5,
+) -> List[Tuple[float, float]]:
+    """Split [ga_dt, gb_dt] into same-sign sub-intervals avoiding known roots (±margin)."""
+    if len(root_dts) == 0:
+        return [(float(ga_dt), float(gb_dt))]
+    interior = np.sort(root_dts[(root_dts > ga_dt) & (root_dts < gb_dt)])
+    if len(interior) == 0:
+        return [(float(ga_dt), float(gb_dt))]
+    segments: List[Tuple[float, float]] = []
+    cur = float(ga_dt)
+    for r in interior:
+        hi_seg = float(r) - margin
+        if hi_seg > cur + 1e-15:
+            segments.append((cur, hi_seg))
+        cur = float(r) + margin
+    if float(gb_dt) > cur + 1e-15:
+        segments.append((cur, float(gb_dt)))
+    return segments or [(float(ga_dt), float(gb_dt))]
+
+
+def _recover_deficit_block_with_lagrange_arb(
+    cufft_info: Dict[str, Any],
+    t_start_str: str,
+    t_start_d: Decimal,
+    ga_dt: float,
+    gb_dt: float,
+    expected_min_roots: int,
+    work_dps: int,
+    surgical_steps: int,
+) -> Tuple[List[str], List[float]]:
+    """Dense Lagrange-8 pre-scan on a Turing deficit block, then Arb polish / targeted fallback."""
+    z_samples: List[float] = []
+    block_roots: List[str] = []
+    delta = float(cufft_info["delta"])
+    eval_dt_start = float(cufft_info["eval_dt_start"])
+    z_all = np.asarray(cufft_info["z_all"], dtype=np.float64)
+    ga_dt = float(ga_dt)
+    gb_dt = float(gb_dt)
+    width_blk = max(0.0, gb_dt - ga_dt)
+    if width_blk <= 0.0:
+        return [], z_samples
+
+    dense_step = delta / 16.0
+    n_steps = int(math.ceil(width_blk / dense_step)) if dense_step > 0.0 else 256
+    n_steps = max(256, min(2048, n_steps))
+    u_grid = np.linspace(ga_dt, gb_dt, n_steps + 1, dtype=np.float64)
+    x_grid = (u_grid - eval_dt_start) / delta
+    z_lag = _eval_lagrange8_uniform(z_all, x_grid)
+    z_samples.extend(z_lag.tolist())
+
+    with localcontext() as ctx:
+        ctx.prec = max(64, work_dps + 16)
+
+        def _off_to_str(dt_off: float) -> str:
+            return f"{t_start_d + Decimal(f'{float(dt_off):.15f}'):.15f}"
+
+        for k in range(len(u_grid) - 1):
+            if z_lag[k] * z_lag[k + 1] > 0.0:
+                continue
+            lo_s = _off_to_str(float(u_grid[k]))
+            hi_s = _off_to_str(float(u_grid[k + 1]))
+            if HAS_FLINT:
+                z_lo = _hardy_z_arb(lo_s, dps=work_dps)
+                z_hi = _hardy_z_arb(hi_s, dps=work_dps)
+                s_lo = _arb_strict_sign(z_lo)
+                s_hi = _arb_strict_sign(z_hi)
+                if s_lo != 0 and s_hi != 0 and s_lo != s_hi:
+                    block_roots.append(
+                        _polish_root_arb_bracket(lo_s, hi_s, dps=work_dps, z_lo=z_lo, z_hi=z_hi)
+                    )
+                    continue
+            w_lo = float(u_grid[max(0, k - 1)])
+            w_hi = float(u_grid[min(len(u_grid) - 1, k + 2)])
+            w_lo_s, w_hi_s = _off_to_str(w_lo), _off_to_str(w_hi)
+            roots_w, sub_z = _scan_bracket_arb(
+                w_lo_s, w_hi_s, dps=work_dps, surgical_steps=12, min_roots_hint=1
+            )
+            z_samples.extend(sub_z)
+            block_roots.extend(roots_w)
+
+    block_roots = _dedupe_root_strings(block_roots, dps=work_dps)
+    need = max(1, int(expected_min_roots))
+    if len(block_roots) >= need:
+        return block_roots, z_samples
+
+    abs_lag = np.abs(z_lag)
+    fallback_brackets: List[Tuple[str, str]] = []
+    if len(z_lag) >= 3:
+        same_sign = (z_lag[:-2] * z_lag[1:-1] > 0.0) & (z_lag[1:-1] * z_lag[2:] > 0.0)
+        local_min = (abs_lag[1:-1] < abs_lag[:-2]) & (abs_lag[1:-1] <= abs_lag[2:])
+        cand_idx = np.where(same_sign & local_min)[0] + 1
+        if len(cand_idx) > 0:
+            order = np.argsort(abs_lag[cand_idx])[:4]
+            for idx in cand_idx[order]:
+                pad = max(dense_step, width_blk * 0.05)
+                fallback_brackets.append(
+                    (_off_to_str(float(u_grid[idx]) - pad), _off_to_str(float(u_grid[idx]) + pad))
+                )
+        dz = np.gradient(z_lag, u_grid)
+        score = abs_lag + np.abs(dz)
+        interior = np.arange(1, len(z_lag) - 1, dtype=np.int64)
+        if len(interior) > 0:
+            order_inf = interior[np.argsort(score[interior])[:4]]
+            for idx in order_inf:
+                pad = max(dense_step, width_blk * 0.05)
+                fallback_brackets.append(
+                    (_off_to_str(float(u_grid[idx]) - pad), _off_to_str(float(u_grid[idx]) + pad))
+                )
+
+    seen_fb = set()
+    for lo_s, hi_s in fallback_brackets:
+        key = (lo_s, hi_s)
+        if key in seen_fb:
+            continue
+        seen_fb.add(key)
+        roots_f, sub_z = _scan_bracket_arb(
+            lo_s,
+            hi_s,
+            dps=work_dps,
+            surgical_steps=max(surgical_steps, 32),
+            min_roots_hint=max(1, need - len(block_roots)),
+        )
+        z_samples.extend(sub_z)
+        block_roots.extend(roots_f)
+        block_roots = _dedupe_root_strings(block_roots, dps=work_dps)
+        if len(block_roots) >= need:
+            break
+
+    return _dedupe_root_strings(block_roots, dps=work_dps), z_samples
+
+
 def inspect_window_tier2(
     t_start_str: str,
     t_end_str: str,
@@ -4307,6 +4801,257 @@ def inspect_window_tier2(
 
     use_gpu = bool(prefer_gpu and HAS_CUPY)
     can_use_cufft = use_gpu and _OS_BIN_KERNEL is not None
+
+    with localcontext() as ctx:
+        ctx.prec = 64
+        t_start_d = Decimal(str(t_start_str).strip())
+        t_end_d = Decimal(str(t_end_str).strip())
+        width_d = t_end_d - t_start_d
+    slice_w = _choose_slice_width(t_start_d, prefer_gpu=prefer_gpu)
+    t_start_f = float(t_start_d)
+    t_end_f = float(t_end_d)
+
+    if width_d > Decimal(slice_w):
+        if is_milestone_cert:
+            sw_work_dps = max(int(dps), 55, int(math.log10(max(10.0, t_end_f))) + 45)
+            slice_map = _map_brackets_to_slices(
+                t_start_d, t_end_d, slice_w, suspect_brackets
+            )
+            slice_results: List[Dict[str, Any]] = []
+            for s_lo, s_hi in slice_map:
+                slice_results.append(
+                    inspect_window_tier2(
+                        s_lo,
+                        s_hi,
+                        suspect_brackets=slice_map[(s_lo, s_hi)],
+                        base_zeros_found=None,
+                        prefer_gpu=prefer_gpu,
+                        mode="milestone_cert",
+                        milestone_type=milestone_type,
+                        lehmer_threshold=lehmer_threshold,
+                        s_threshold=s_threshold,
+                    )
+                )
+            merged_anoms: List[Dict[str, Any]] = []
+            merged_cert_roots: List[str] = []
+            max_abs_z = 0.0
+            max_abs_s = 0.0
+            min_gap: Optional[float] = None
+            method_out = tier2_method
+            for res in slice_results:
+                merged_anoms.extend(res.get("anomalies") or [])
+                merged_cert_roots.extend(res.get("certified_roots") or [])
+                tel = res.get("telemetry") or {}
+                max_abs_z = max(max_abs_z, float(tel.get("max_abs_z") or 0.0))
+                max_abs_s = max(max_abs_s, float(tel.get("max_abs_s") or 0.0))
+                mg = tel.get("min_gap_normalized")
+                if mg is not None:
+                    min_gap = mg if min_gap is None else min(min_gap, float(mg))
+                if res.get("method"):
+                    method_out = str(res["method"])
+            merged_anoms = _dedupe_tier2_anomalies(merged_anoms)
+            merged_cert_roots = _dedupe_root_strings(merged_cert_roots, dps=sw_work_dps)
+            if base_zeros_found is not None:
+                out_zeros = int(base_zeros_found)
+            elif merged_cert_roots:
+                out_zeros = len(merged_cert_roots)
+            elif slice_results:
+                out_zeros = sum(int(r.get("zeros_found") or 0) for r in slice_results)
+            else:
+                out_zeros = 0
+            turing_ok = bool(slice_results) and all(
+                bool(r.get("turing_verified")) for r in slice_results
+            )
+            elapsed_sw = time.perf_counter() - t0
+            r_hash = _super_window_result_hash(
+                t_start_str,
+                t_end_str,
+                out_zeros,
+                turing_ok,
+                merged_cert_roots,
+            )
+            return {
+                "method": method_out,
+                "zeros_found": int(out_zeros),
+                "turing_verified": turing_ok,
+                "telemetry": {
+                    "max_abs_z": max_abs_z,
+                    "max_abs_s": max_abs_s,
+                    "min_gap_normalized": min_gap,
+                    "spacing_histogram": None,
+                    "pair_corr_histogram": None,
+                    "fourier_cos": None,
+                    "gram_block_hist": None,
+                    "result_hash": r_hash,
+                    "compute_seconds": round(elapsed_sw, 4),
+                },
+                "anomalies": merged_anoms,
+                "certified_roots": merged_cert_roots,
+            }
+
+        # Recovery super-window
+        merged_anomalies_sw: List[Dict[str, Any]] = []
+        merged_recovered: List[str] = []
+        max_abs_z_sw = 0.0
+        max_abs_s_sw = 0.0
+        min_gap_sw: Optional[float] = None
+        method_sw = tier2_method
+        fast_ok = False
+        total_zeros_sw = 0
+        all_verified_sw = True
+
+        brackets_in = suspect_brackets or []
+        if brackets_in and base_zeros_found is not None:
+            slice_map_fast = _map_brackets_to_slices(
+                t_start_d, t_end_d, slice_w, brackets_in
+            )
+            deltas: List[int] = []
+            slice_verified: List[bool] = []
+            for s_lo, s_hi in slice_map_fast:
+                s_brackets = slice_map_fast[(s_lo, s_hi)]
+                t1_slice = sweep_window_tier1(
+                    s_lo,
+                    s_hi,
+                    prefer_gpu=prefer_gpu,
+                    slice_width=slice_w,
+                    lehmer_threshold=lehmer_threshold,
+                    s_threshold=s_threshold,
+                )
+                slice_t1_zeros = int(t1_slice.get("zeros_found") or 0)
+                tel1 = t1_slice.get("telemetry") or {}
+                max_abs_z_sw = max(max_abs_z_sw, float(tel1.get("max_abs_z") or 0.0))
+                if t1_slice.get("method"):
+                    method_sw = str(t1_slice["method"])
+
+                if bool(t1_slice.get("turing_verified")):
+                    deltas.append(0)
+                    slice_verified.append(True)
+                    continue
+
+                has_wide = False
+                narrow_brackets: List[Any] = []
+                for entry in s_brackets:
+                    lo_bd, hi_bd = _bracket_bounds_decimal(entry)
+                    if hi_bd - lo_bd > Decimal("10"):
+                        has_wide = True
+                    else:
+                        narrow_brackets.append(entry)
+                if has_wide:
+                    brackets_for_t2 = t1_slice.get("suspect_brackets") or None
+                else:
+                    brackets_for_t2 = narrow_brackets or None
+
+                t2_slice = inspect_window_tier2(
+                    s_lo,
+                    s_hi,
+                    suspect_brackets=brackets_for_t2,
+                    base_zeros_found=slice_t1_zeros,
+                    prefer_gpu=prefer_gpu,
+                    mode="recovery",
+                    lehmer_threshold=lehmer_threshold,
+                    s_threshold=s_threshold,
+                )
+                if t2_slice.get("method"):
+                    method_sw = str(t2_slice["method"])
+                delta_i = int(t2_slice.get("zeros_found") or 0) - slice_t1_zeros
+                deltas.append(delta_i)
+                slice_verified.append(bool(t2_slice.get("turing_verified")))
+                merged_anomalies_sw.extend(t2_slice.get("anomalies") or [])
+                merged_recovered.extend(t2_slice.get("recovered_roots") or [])
+                tel2 = t2_slice.get("telemetry") or {}
+                max_abs_z_sw = max(max_abs_z_sw, float(tel2.get("max_abs_z") or 0.0))
+                max_abs_s_sw = max(max_abs_s_sw, float(tel2.get("max_abs_s") or 0.0))
+                mg2 = tel2.get("min_gap_normalized")
+                if mg2 is not None:
+                    min_gap_sw = mg2 if min_gap_sw is None else min(min_gap_sw, float(mg2))
+
+            if slice_map_fast and all(slice_verified) and sum(deltas) > 0:
+                fast_ok = True
+                total_zeros_sw = int(base_zeros_found) + sum(deltas)
+
+        if not fast_ok:
+            sw_work_dps = max(int(dps), 55, int(math.log10(max(10.0, t_end_f))) + 45)
+            merged_anomalies_sw = []
+            merged_recovered = []
+            max_abs_z_sw = 0.0
+            max_abs_s_sw = 0.0
+            min_gap_sw = None
+            all_verified_sw = True
+            total_zeros_sw = 0
+            for s_lo, s_hi in _partition_window_slices(t_start_d, t_end_d, slice_w):
+                slice_res = sweep_window_tier1(
+                    s_lo,
+                    s_hi,
+                    prefer_gpu=prefer_gpu,
+                    slice_width=slice_w,
+                    lehmer_threshold=lehmer_threshold,
+                    s_threshold=s_threshold,
+                )
+                tel_s = slice_res.get("telemetry") or {}
+                max_abs_z_sw = max(max_abs_z_sw, float(tel_s.get("max_abs_z") or 0.0))
+                if slice_res.get("method"):
+                    method_sw = str(slice_res["method"])
+                if bool(slice_res.get("turing_verified")):
+                    total_zeros_sw += int(slice_res.get("zeros_found") or 0)
+                else:
+                    slice_t2 = inspect_window_tier2(
+                        s_lo,
+                        s_hi,
+                        suspect_brackets=slice_res.get("suspect_brackets"),
+                        base_zeros_found=int(slice_res.get("zeros_found") or 0),
+                        prefer_gpu=prefer_gpu,
+                        mode="recovery",
+                        lehmer_threshold=lehmer_threshold,
+                        s_threshold=s_threshold,
+                    )
+                    total_zeros_sw += int(slice_t2.get("zeros_found") or 0)
+                    merged_anomalies_sw.extend(slice_t2.get("anomalies") or [])
+                    merged_recovered.extend(slice_t2.get("recovered_roots") or [])
+                    all_verified_sw &= bool(slice_t2.get("turing_verified"))
+                    tel2 = slice_t2.get("telemetry") or {}
+                    max_abs_z_sw = max(max_abs_z_sw, float(tel2.get("max_abs_z") or 0.0))
+                    max_abs_s_sw = max(max_abs_s_sw, float(tel2.get("max_abs_s") or 0.0))
+                    mg2 = tel2.get("min_gap_normalized")
+                    if mg2 is not None:
+                        min_gap_sw = mg2 if min_gap_sw is None else min(min_gap_sw, float(mg2))
+                    if slice_t2.get("method"):
+                        method_sw = str(slice_t2["method"])
+
+        merged_anomalies_sw = _dedupe_tier2_anomalies(merged_anomalies_sw)
+        sw_work_dps = max(int(dps), 55, int(math.log10(max(10.0, t_end_f))) + 45)
+        merged_recovered = _dedupe_root_strings(merged_recovered, dps=sw_work_dps)
+        if fast_ok:
+            turing_final = True
+        else:
+            turing_final = bool(all_verified_sw)
+        elapsed_sw = time.perf_counter() - t0
+        r_hash = _super_window_result_hash(
+            t_start_str,
+            t_end_str,
+            total_zeros_sw,
+            turing_final,
+            merged_recovered,
+        )
+        out: Dict[str, Any] = {
+            "method": method_sw,
+            "zeros_found": int(total_zeros_sw),
+            "turing_verified": turing_final,
+            "telemetry": {
+                "max_abs_z": max_abs_z_sw,
+                "max_abs_s": max_abs_s_sw,
+                "min_gap_normalized": min_gap_sw,
+                "spacing_histogram": None,
+                "pair_corr_histogram": None,
+                "fourier_cos": None,
+                "gram_block_hist": None,
+                "result_hash": r_hash,
+                "compute_seconds": round(elapsed_sw, 4),
+            },
+            "anomalies": merged_anomalies_sw,
+        }
+        if merged_recovered:
+            out["recovered_roots"] = merged_recovered
+        return out
 
     # --- Phase 0: Fast dense GPU/NumPy re-sweep (accurate for T < 1e10, recovery only) ---
     if t_end_f < 1e10 and not is_milestone_cert:
@@ -4563,8 +5308,15 @@ def inspect_window_tier2(
                 recovered_roots.extend(roots_b)
         recovered_roots = _dedupe_root_strings(recovered_roots, dps=work_dps)
 
-    # High-T Turing verification via padded cuFFT base grid + Arb-recovered roots + deficit-block fast path
-    if t_end_f >= 1e10 and can_use_cufft:
+    # High-T GPU recovery: padded cuFFT + deficit-block fast path (+ uncrossed-min backup).
+    # Empty suspect_brackets still enter Phase 1a when prefer_gpu and CUDA are available.
+    if t_end_f >= 1e10 and use_gpu and can_use_cufft:
+
+        def _dt_to_str(dt_val: float) -> str:
+            with localcontext() as ctx:
+                ctx.prec = max(64, work_dps + 16)
+                return f"{t_start_d + Decimal(f'{dt_val:.15f}'):.15f}"
+
         cufft_info = _cufft_padded_window_sweep(t_start_str, t_end_str)
         dt_merged = _merge_arb_roots_into_dt(
             cufft_info["dt_all"], recovered_roots, t_start_str, dps=work_dps
@@ -4585,22 +5337,34 @@ def inspect_window_tier2(
         # Deficit-block fast path BEFORE ever falling back to a full-window Phase 2 Arb sweep
         rh_anomalies: List[Dict[str, Any]] = []
         if not gram_turing["turing_verified"] and gram_turing.get("deficit_blocks"):
-            def _dt_to_str(dt_val: float) -> str:
-                with localcontext() as ctx:
-                    ctx.prec = max(64, work_dps + 16)
-                    return f"{t_start_d + Decimal(f'{dt_val:.15f}'):.15f}"
-
-            for ga_dt, gb_dt, _ in gram_turing["deficit_blocks"]:
-                ga_s = _dt_to_str(ga_dt)
-                gb_s = _dt_to_str(gb_dt)
-                blk_roots, sub_z = _scan_bracket_arb(
-                    ga_s, gb_s, dps=work_dps, surgical_steps=max(surgical_steps, 32), min_roots_hint=2
+            for ga_dt, gb_dt, deficit in gram_turing["deficit_blocks"]:
+                dt_base_arr = np.asarray(cufft_info["dt_all"], dtype=np.float64)
+                existing_in_block = int(np.sum((dt_base_arr > float(ga_dt)) & (dt_base_arr < float(gb_dt))))
+                expected_min = existing_in_block + max(1, int(deficit))
+                blk_roots, sub_z = _recover_deficit_block_with_lagrange_arb(
+                    cufft_info,
+                    t_start_str,
+                    t_start_d,
+                    float(ga_dt),
+                    float(gb_dt),
+                    expected_min,
+                    work_dps,
+                    surgical_steps,
                 )
                 z_samples.extend(sub_z)
                 if blk_roots:
                     recovered_roots = _dedupe_root_strings(recovered_roots + blk_roots, dps=work_dps)
+                    replace_ranges = (
+                        [(float(ga_dt), float(gb_dt))]
+                        if len(blk_roots) >= existing_in_block
+                        else None
+                    )
                     dt_merged = _merge_arb_roots_into_dt(
-                        cufft_info["dt_all"], recovered_roots, t_start_str, dps=work_dps
+                        cufft_info["dt_all"],
+                        recovered_roots,
+                        t_start_str,
+                        dps=work_dps,
+                        replace_ranges=replace_ranges,
                     )
                     gram_turing = _verify_window_gram_turing_high_t(
                         t_start_str,
@@ -4617,12 +5381,84 @@ def inspect_window_tier2(
                     if gram_turing["turing_verified"]:
                         break
 
-            # Still short after scanning deficit blocks -> classify tightest uncrossed extremum in Arb
+            # Still short after scanning deficit blocks -> classify on root-split sub-intervals
             if not gram_turing["turing_verified"] and gram_turing.get("deficit_blocks"):
                 for ga_dt, gb_dt, _ in gram_turing["deficit_blocks"]:
-                    ga_s = _dt_to_str(ga_dt)
-                    gb_s = _dt_to_str(gb_dt)
-                    clf = _classify_rh_candidate_extremum(ga_s, gb_s, dps=work_dps)
+                    known_dt = dt_merged[(dt_merged > float(ga_dt)) & (dt_merged < float(gb_dt))]
+                    for sub_lo, sub_hi in _split_dt_interval_around_roots(
+                        float(ga_dt), float(gb_dt), known_dt, margin=1e-5
+                    ):
+                        ga_s = _dt_to_str(sub_lo)
+                        gb_s = _dt_to_str(sub_hi)
+                        clf = _classify_rh_candidate_extremum(ga_s, gb_s, dps=work_dps)
+                        if clf is None:
+                            continue
+                        if clf["classification"] == "real_pair":
+                            new_r = [
+                                _polish_root_arb_bracket(b_lo, b_hi, dps=work_dps)
+                                for b_lo, b_hi in clf["brackets"]
+                            ]
+                            recovered_roots = _dedupe_root_strings(recovered_roots + new_r, dps=work_dps)
+                            dt_merged = _merge_arb_roots_into_dt(
+                                cufft_info["dt_all"], recovered_roots, t_start_str, dps=work_dps
+                            )
+                            gram_turing = _verify_window_gram_turing_high_t(
+                                t_start_str,
+                                t_end_str,
+                                dt_merged,
+                                cufft_info["z_all"],
+                                cufft_info["delta"],
+                                use_gpu=use_gpu,
+                                eval_dt_start=cufft_info["eval_dt_start"],
+                                eval_dt_end=cufft_info["eval_dt_end"],
+                                use_outer_anchors=cufft_info["use_outer_anchors"],
+                                s_threshold=s_threshold,
+                            )
+                            if gram_turing["turing_verified"]:
+                                break
+                        elif clf.get("anomaly") is not None:
+                            rh_anomalies.append(clf["anomaly"])
+                    if gram_turing["turing_verified"]:
+                        break
+
+        # Uncrossed local-minima backup when deficit_blocks missed wing / broad Rosser deficits
+        if not gram_turing["turing_verified"]:
+            uncrossed_brackets = _tier2_uncrossed_min_brackets_from_cufft(
+                cufft_info, t_start_d, width_f, work_dps, max_brackets=8, half_grid_steps=2
+            )
+            batch_roots: List[str] = []
+            for lo_s, hi_s in uncrossed_brackets:
+                roots_b, sub_z = _scan_bracket_arb(
+                    lo_s,
+                    hi_s,
+                    dps=work_dps,
+                    surgical_steps=max(surgical_steps, 32),
+                    min_roots_hint=2,
+                )
+                z_samples.extend(sub_z)
+                if roots_b:
+                    batch_roots.extend(roots_b)
+            if batch_roots:
+                recovered_roots = _dedupe_root_strings(recovered_roots + batch_roots, dps=work_dps)
+                dt_merged = _merge_arb_roots_into_dt(
+                    cufft_info["dt_all"], recovered_roots, t_start_str, dps=work_dps
+                )
+                gram_turing = _verify_window_gram_turing_high_t(
+                    t_start_str,
+                    t_end_str,
+                    dt_merged,
+                    cufft_info["z_all"],
+                    cufft_info["delta"],
+                    use_gpu=use_gpu,
+                    eval_dt_start=cufft_info["eval_dt_start"],
+                    eval_dt_end=cufft_info["eval_dt_end"],
+                    use_outer_anchors=cufft_info["use_outer_anchors"],
+                    s_threshold=s_threshold,
+                )
+
+            if not gram_turing["turing_verified"]:
+                for lo_s, hi_s in uncrossed_brackets:
+                    clf = _classify_rh_candidate_extremum(lo_s, hi_s, dps=work_dps)
                     if clf is None:
                         continue
                     if clf["classification"] == "real_pair":
@@ -4701,6 +5537,34 @@ def inspect_window_tier2(
                 "recovered_roots": recovered_roots,
             }
 
+        # GPU Phase 1a exhausted: never fall through to full-window Phase 2 CPU Arb on this window.
+        elapsed = time.perf_counter() - t0
+        dt_win = dt_merged[(dt_merged >= 0.0) & (dt_merged < width_f)]
+        anoms_rec, min_g = _pair_triple_anomalies_from_roots(recovered_roots, force_pair=False)
+        z_win = cufft_info["z_all"][
+            cufft_info["pad_left_steps"] : cufft_info["pad_left_steps"] + cufft_info["num_points"]
+        ]
+        max_z = float(np.max(np.abs(z_win))) if len(z_win) else float(max((abs(v) for v in z_samples), default=0.0))
+        out_anoms = anoms_rec + rh_anomalies if rh_anomalies else anoms_rec
+        return {
+            "method": tier2_method,
+            "zeros_found": int(len(dt_win)),
+            "turing_verified": bool(gram_turing["turing_verified"]),
+            "telemetry": {
+                "max_abs_z": max_z,
+                "max_abs_s": float(gram_turing["max_abs_s"]),
+                "min_gap_normalized": min_g,
+                "spacing_histogram": None,
+                "pair_corr_histogram": None,
+                "fourier_cos": None,
+                "gram_block_hist": None,
+                "result_hash": _hash_roots(recovered_roots),
+                "compute_seconds": round(elapsed, 4),
+            },
+            "anomalies": out_anoms,
+            "recovered_roots": recovered_roots,
+        }
+
     elif suspect_brackets and base_zeros_found is not None and len(recovered_roots) > 0:
         # CPU-only surgical recovery verification: use exact Arb theta difference (no FP64 _expected_zero_count)
         if HAS_FLINT and t_end_f >= 1e10:
@@ -4767,6 +5631,43 @@ def inspect_window_tier2(
     # =========================================================================
     # Phase 2: Full-window arbitrary-precision Arb / mpmath fallback
     # =========================================================================
+    if t_end_f >= 1e10 and width_f > 50:
+        print(
+            f"[tier2] REFUSING full-window Phase 2 Arb sweep for high-T super-wide window "
+            f"{t_start_str}..{t_end_str} (width={width_f:.0f}); return turing_verified=False"
+        )
+        guard_roots = list(recovered_roots) if recovered_roots else []
+        guard_zeros = int(base_zeros_found) if base_zeros_found is not None else len(guard_roots)
+        guard_anom_list: List[Dict[str, Any]] = []
+        if guard_roots:
+            guard_anom_list, _ = _pair_triple_anomalies_from_roots(guard_roots, force_pair=False)
+        guard_anoms = _dedupe_tier2_anomalies(guard_anom_list)
+        elapsed_guard = time.perf_counter() - t0
+        return {
+            "method": tier2_method,
+            "zeros_found": int(guard_zeros),
+            "turing_verified": False,
+            "telemetry": {
+                "max_abs_z": float(max((abs(v) for v in z_samples), default=0.0)),
+                "max_abs_s": 0.0,
+                "min_gap_normalized": None,
+                "spacing_histogram": None,
+                "pair_corr_histogram": None,
+                "fourier_cos": None,
+                "gram_block_hist": None,
+                "result_hash": _super_window_result_hash(
+                    t_start_str,
+                    t_end_str,
+                    int(guard_zeros),
+                    False,
+                    guard_roots,
+                ),
+                "compute_seconds": round(elapsed_guard, 4),
+            },
+            "anomalies": guard_anoms,
+            "recovered_roots": guard_roots,
+        }
+
     t_ref = max(14.0, t_end_f)
     mean_gap = TWO_PI / math.log(t_ref / TWO_PI)
     total_steps = max(16, int(math.ceil(width_f / (mean_gap / float(samples_per_mean_gap)))))
@@ -4905,6 +5806,7 @@ def inspect_window_tier2(
         s_threshold=s_threshold,
         use_gpu=False,
         t_start_str=t_start_str,
+        include_filtered_hists=False,
     )
     return {
         "method": tier2_method,

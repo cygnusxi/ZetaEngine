@@ -1,3 +1,7 @@
+# Copyright (c) 2026 Cygnus Codeworks (Paradox Research)
+# Source-available for auditing, contributing, and Official Network participation.
+# No commercial use, personal gain, or competing networks without written consent.
+# See LICENSE in the repository root for full terms.
 """Distributed Zeta Zero Worker Client."""
 import argparse
 from decimal import Decimal, InvalidOperation
@@ -83,9 +87,7 @@ def save_config(path: Path, cfg: Dict[str, str]) -> None:
 
 
 def build_headers(api_key: str) -> Dict[str, str]:
-    """
-    Match the exact header names expected by your worker_auth.py & worker_validation.py.
-    """
+    """HTTP headers required for worker API authentication."""
     return {
         "Authorization": f"Bearer {api_key}",
         "X-Worker-Key": api_key,
@@ -260,11 +262,18 @@ def _resolve_batch_size_hint(args, use_gpu: bool) -> Optional[int]:
 
 
 def _run_tier1_sweep(task: dict, use_gpu: bool, slice_width: Optional[int] = None) -> dict:
+    kwargs = {
+        "prefer_gpu": use_gpu,
+        "slice_width": slice_width,
+    }
+    if task.get("s_threshold") is not None:
+        kwargs["s_threshold"] = float(task["s_threshold"])
+    if task.get("lehmer_threshold") is not None:
+        kwargs["lehmer_threshold"] = float(task["lehmer_threshold"])
     return sweep_window_tier1(
         task["t_start"],
         task["t_end"],
-        prefer_gpu=use_gpu,
-        slice_width=slice_width,
+        **kwargs,
     )
 
 
